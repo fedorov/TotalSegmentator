@@ -16,7 +16,9 @@ import numpy as np
 import nibabel as nib
 
 from totalsegmentator.map_to_binary import class_map, class_map_5_parts, commercial_models
-from totalsegmentator.config import get_totalseg_dir, get_weights_dir, is_valid_license, has_valid_license, has_valid_license_offline
+from totalsegmentator.config import get_totalseg_dir, get_weights_dir, is_valid_license, has_valid_license, has_valid_license_offline, get_version
+from totalsegmentator.nifti_ext_header import load_multilabel_nifti, add_label_map_to_nifti
+from totalsegmentator.map_tasks_config import TASK_ID_WEIGHTS_CONFIGS
 
 """
 Helpers to suppress stdout prints from nnunet
@@ -31,10 +33,36 @@ def nostdout(verbose=False):
     if not verbose:
         save_stdout = sys.stdout
         sys.stdout = DummyFile()
-        yield
-        sys.stdout = save_stdout
+        try:
+            yield
+        finally:
+            sys.stdout = save_stdout
     else:
         yield
+
+
+def robust_rmtree(path, max_retries=3, delay=0.5):
+    """
+    Robustly remove a directory tree, handling issues with NFS and network filesystems.
+    
+    Args:
+        path: Path to directory to remove
+        max_retries: Maximum number of retry attempts
+        delay: Delay in seconds between retries
+    """
+    for attempt in range(max_retries):
+        try:
+            if os.path.exists(path):
+                shutil.rmtree(path)
+            return  # Success
+        except OSError as e:
+            if attempt < max_retries - 1:
+                # Wait and retry
+                time.sleep(delay)
+                delay *= 2  # Exponential backoff
+            else:
+                # Last attempt failed, raise the error
+                raise OSError(f"Failed to remove {path} after {max_retries} attempts: {e}")
 
 
 def download_model_with_license_and_unpack(task_name, config_dir):
@@ -50,14 +78,15 @@ def download_model_with_license_and_unpack(task_name, config_dir):
         return False
 
     tempfile = config_dir / "tmp_download_file.zip"
-    url = "http://backend.totalsegmentator.com:80/"
+    url = "https://backend.totalsegmentator.com:443/"
 
     # Download
     try:
         st = time.time()
         r = requests.post(url + "download_weights",
                           json={"license_number": license_number,
-                                "task": task_name},
+                                "task": task_name,
+                                "version": get_version()},
                           timeout=300,
                           stream=True)
         r.raise_for_status()  # Raise an exception for HTTP errors (4xx, 5xx)
@@ -136,9 +165,6 @@ def download_pretrained_weights(task_id):
 
     config_dir = get_weights_dir()
     config_dir.mkdir(exist_ok=True, parents=True)
-    # (config_dir / "3d_fullres").mkdir(exist_ok=True, parents=True)
-    # (config_dir / "3d_lowres").mkdir(exist_ok=True, parents=True)
-    # (config_dir / "2d").mkdir(exist_ok=True, parents=True)
 
     old_weights = [
         "nnUNet/3d_fullres/Task251_TotalSegmentator_part1_organs_1139subj",
@@ -163,160 +189,51 @@ def download_pretrained_weights(task_id):
         # "Dataset297_TotalSegmentator_total_3mm_1559subj",  # for >= v2.0.4
         "Dataset297_TotalSegmentator_total_3mm_1559subj_v204",  # for >= v2.0.5
         # "Dataset298_TotalSegmentator_total_6mm_1559subj",  # for >= v2.0.5
+        "Dataset302_vertebrae_body_1559subj",
+        "body_stats_models_2026_02_11"
     ]
 
     # url = "http://backend.totalsegmentator.com"
     url = "https://github.com/wasserth/TotalSegmentator/releases/download"
 
-    if task_id == 291:
-        weights_path = config_dir / "Dataset291_TotalSegmentator_part1_organs_1559subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/6802342/files/Task251_TotalSegmentator_part1_organs_1139subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset291_TotalSegmentator_part1_organs_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset291_TotalSegmentator_part1_organs_1559subj.zip"
-    elif task_id == 292:
-        weights_path = config_dir / "Dataset292_TotalSegmentator_part2_vertebrae_1532subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/6802358/files/Task252_TotalSegmentator_part2_vertebrae_1139subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset292_TotalSegmentator_part2_vertebrae_1532subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset292_TotalSegmentator_part2_vertebrae_1532subj.zip"
-    elif task_id == 293:
-        weights_path = config_dir / "Dataset293_TotalSegmentator_part3_cardiac_1559subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/6802360/files/Task253_TotalSegmentator_part3_cardiac_1139subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset293_TotalSegmentator_part3_cardiac_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset293_TotalSegmentator_part3_cardiac_1559subj.zip"
-    elif task_id == 294:
-        weights_path = config_dir / "Dataset294_TotalSegmentator_part4_muscles_1559subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/6802366/files/Task254_TotalSegmentator_part4_muscles_1139subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset294_TotalSegmentator_part4_muscles_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset294_TotalSegmentator_part4_muscles_1559subj.zip"
-    elif task_id == 295:
-        weights_path = config_dir / "Dataset295_TotalSegmentator_part5_ribs_1559subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/6802452/files/Task255_TotalSegmentator_part5_ribs_1139subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset295_TotalSegmentator_part5_ribs_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset295_TotalSegmentator_part5_ribs_1559subj.zip"
-    elif task_id == 297:
-        weights_path = config_dir / "Dataset297_TotalSegmentator_total_3mm_1559subj"
-        # weights_path = config_dir / "Dataset297_TotalSegmentator_total_3mm_1559subj_v204"
-        # WEIGHTS_URL = "https://zenodo.org/record/6802052/files/Task256_TotalSegmentator_3mm_1139subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset297_TotalSegmentator_total_3mm_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset297_TotalSegmentator_total_3mm_1559subj.zip"  # v200
-        # WEIGHTS_URL = url + "/v2.0.4-weights/Dataset297_TotalSegmentator_total_3mm_1559subj_v204.zip"
-        # WEIGHTS_URL = url + "/v2.0.5-weights/Dataset297_TotalSegmentator_total_3mm_1559subj_v205.zip"
-    elif task_id == 298:
-        weights_path = config_dir / "Dataset298_TotalSegmentator_total_6mm_1559subj"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset298_TotalSegmentator_total_6mm_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset298_TotalSegmentator_total_6mm_1559subj.zip"
-        # WEIGHTS_URL = url + "/v2.0.5-weights/Dataset298_TotalSegmentator_total_6mm_1559subj_v205.zip"
-    elif task_id == 299:
-        weights_path = config_dir / "Dataset299_body_1559subj"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset299_body_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset299_body_1559subj.zip"
-    elif task_id == 300:
-        weights_path = config_dir / "Dataset300_body_6mm_1559subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/7334272/files/Task269_Body_extrem_6mm_1200subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset300_body_6mm_1559subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset300_body_6mm_1559subj.zip"
-    elif task_id == 775:
-        weights_path = config_dir / "Dataset775_head_glands_cavities_492subj"
-        WEIGHTS_URL = url + "/v2.3.0-weights/Dataset775_head_glands_cavities_492subj.zip"
-    elif task_id == 776:
-        weights_path = config_dir / "Dataset776_headneck_bones_vessels_492subj"
-        WEIGHTS_URL = url + "/v2.3.0-weights/Dataset776_headneck_bones_vessels_492subj.zip"
-    elif task_id == 777:
-        weights_path = config_dir / "Dataset777_head_muscles_492subj"
-        WEIGHTS_URL = url + "/v2.3.0-weights/Dataset777_head_muscles_492subj.zip"
-    elif task_id == 778:
-        weights_path = config_dir / "Dataset778_headneck_muscles_part1_492subj"
-        WEIGHTS_URL = url + "/v2.3.0-weights/Dataset778_headneck_muscles_part1_492subj.zip"
-    elif task_id == 779:
-        weights_path = config_dir / "Dataset779_headneck_muscles_part2_492subj"
-        WEIGHTS_URL = url + "/v2.3.0-weights/Dataset779_headneck_muscles_part2_492subj.zip"
-                
-    # MR models
-    elif task_id == 730:
-        weights_path = config_dir / "Dataset730_TotalSegmentatorMRI_part1_organs_495subj"
-        WEIGHTS_URL = url + "/v2.2.0-weights/Dataset730_TotalSegmentatorMRI_part1_organs_495subj.zip"
-    elif task_id == 731:
-        weights_path = config_dir / "Dataset731_TotalSegmentatorMRI_part2_muscles_495subj"
-        WEIGHTS_URL = url + "/v2.2.0-weights/Dataset731_TotalSegmentatorMRI_part2_muscles_495subj.zip"
-    elif task_id == 732:
-        weights_path = config_dir / "Dataset732_TotalSegmentatorMRI_total_3mm_495subj"
-        WEIGHTS_URL = url + "/v2.2.0-weights/Dataset732_TotalSegmentatorMRI_total_3mm_495subj.zip"
-    elif task_id == 733:
-        weights_path = config_dir / "Dataset733_TotalSegmentatorMRI_total_6mm_495subj"
-        WEIGHTS_URL = url + "/v2.2.0-weights/Dataset733_TotalSegmentatorMRI_total_6mm_495subj.zip"
-
-    # Models from other projects
-    elif task_id == 258:
-        weights_path = config_dir / "Dataset258_lung_vessels_248subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/7064718/files/Task258_lung_vessels_248subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset258_lung_vessels_248subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset258_lung_vessels_248subj.zip"
-    elif task_id == 200:
-        weights_path = config_dir / "Task200_covid_challenge"
-        WEIGHTS_URL = "TODO"
-    elif task_id == 201:
-        weights_path = config_dir / "Task201_covid"
-        WEIGHTS_URL = "TODO"
-    # elif task_id == 152:
-    #     weights_path = config_dir / "Task152_icbbig_TN"
-    #     WEIGHTS_URL = "TODO"
-    elif task_id == 150:
-        weights_path = config_dir / "Dataset150_icb_v0"
-        # WEIGHTS_URL = "https://zenodo.org/record/7079161/files/Task150_icb_v0.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset150_icb_v0.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset150_icb_v0.zip"
-    elif task_id == 260:
-        weights_path = config_dir / "Dataset260_hip_implant_71subj"
-        # WEIGHTS_URL = "https://zenodo.org/record/7234263/files/Task260_hip_implant_71subj.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset260_hip_implant_71subj.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset260_hip_implant_71subj.zip"
-    elif task_id == 315:
-        weights_path = config_dir / "Dataset315_thoraxCT"
-        # WEIGHTS_URL = "https://zenodo.org/record/7510288/files/Task315_thoraxCT.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset315_thoraxCT.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset315_thoraxCT.zip"
-    elif task_id == 503:
-        weights_path = config_dir / "Dataset503_cardiac_motion"
-        # WEIGHTS_URL = "https://zenodo.org/record/7271576/files/Task503_cardiac_motion.zip?download=1"
-        # WEIGHTS_URL = url + "/static/totalseg_v2/Dataset503_cardiac_motion.zip"
-        WEIGHTS_URL = url + "/v2.0.0-weights/Dataset503_cardiac_motion.zip"
-    elif task_id == 8:
-        weights_path = config_dir / "Task008_HepaticVessel"
-        WEIGHTS_URL = url + "/v2.4.0-weights/Dataset008_HepaticVessel.zip"
-
-    # Commercial models
-    elif task_id == 304:
-        weights_path = config_dir / "Dataset304_appendicular_bones_ext_1559subj"
-    elif task_id == 301:
-        weights_path = config_dir / "Dataset301_heart_highres_1559subj"
-    elif task_id == 303:
-        weights_path = config_dir / "Dataset303_face_1559subj"
-    elif task_id == 481:
-        weights_path = config_dir / "Dataset481_tissue_1559subj"
-    elif task_id == 302:
-        weights_path = config_dir / "Dataset302_vertebrae_body_1559subj"
-    elif task_id == 734:
-        weights_path = config_dir / "Dataset734_TotalSegmentatorMRI_tissue_495subj"
-    elif task_id == 737:
-        weights_path = config_dir / "Dataset737_TotalSegmentatorMRI_face_495subj"
-    elif task_id == 409:
-        weights_path = config_dir / "Dataset409_neuro_550subj"
-
-    else:
+    if task_id not in TASK_ID_WEIGHTS_CONFIGS:
         raise ValueError(f"For task_id {task_id} no download path was found.")
 
+    info = TASK_ID_WEIGHTS_CONFIGS[task_id]
+
+    # Resolve Path
+    folder_path = info.get("foldername")
+    rel_path = info.get("rel_path")
+    if rel_path is not None:
+        folder_path = Path(rel_path) / Path(folder_path)
+    weights_path = config_dir / Path(folder_path)
+
+    # Resolve URL
+    version = info.get("version")
+    WEIGHTS_URL = None
+
+    if version == "TODO":
+        WEIGHTS_URL = "TODO"
+    elif version is not None:
+        filename = info.get("foldername")
+        WEIGHTS_URL = f"{url}/{version}/{filename}.zip"
 
     for old_weight in old_weights:
         if (config_dir / old_weight).exists():
-            shutil.rmtree(config_dir / old_weight)
+            robust_rmtree(config_dir / old_weight)
 
     if not weights_path.exists():
 
         print(f"Downloading model for Task {task_id} ...")
 
         commercial_models_inv = {v: k for k, v in commercial_models.items()}
+        weights_path.parent.mkdir(exist_ok=True, parents=True)
         if task_id in commercial_models_inv:
-            download_model_with_license_and_unpack(commercial_models_inv[task_id], config_dir)
+            download_task_name = commercial_models_inv[task_id]
+            download_model_with_license_and_unpack(download_task_name, weights_path.parent)
+        elif info.get("commercial"):
+            # String task ids (e.g. body_stats_ct) that are served from the license server
+            download_model_with_license_and_unpack(task_id, weights_path.parent)
         else:
             # r = requests.get(WEIGHTS_URL)
             # with zipfile.ZipFile(io.BytesIO(r.content)) as zip_f:
@@ -330,7 +247,7 @@ def download_pretrained_weights(task_id):
             # delete tmp file
             # (config_dir / "tmp_download_file.zip").unlink()
 
-            download_url_and_unpack(WEIGHTS_URL, config_dir)
+            download_url_and_unpack(WEIGHTS_URL, weights_path.parent)
 
 
 def combine_masks_to_multilabel_file(masks_dir, multilabel_file):
@@ -357,21 +274,23 @@ def combine_masks_to_multilabel_file(masks_dir, multilabel_file):
     nib.save(nib.Nifti1Image(img_out, ref_img.affine), multilabel_file)
 
 
-def combine_masks(mask_dir, class_type):
+def combine_masks(mask_dir, class_type, multilabel=False):
     """
     Combine classes to masks
 
-    mask_dir: directory of totalsegmetator masks
-    class_type: ribs | vertebrae | vertebrae_ribs | lung | heart
+    mask_dir: directory of totalsegmetator masks or path to a multilabel nifti file
+    class_type: ribs | vertebrae | vertebrae_ribs | lung | heart | list of custom class names
+    multilabel: if True, the output mask is a multilabel nifti file
 
     returns: nibabel image
     """
+    rib_classes = [f"rib_left_{idx}" for idx in range(1, 13)] + [f"rib_right_{idx}" for idx in range(1, 13)]  # + ["sternum",]
     if class_type == "ribs":
-        masks = list(class_map_5_parts["class_map_part_ribs"].values())
+        masks = rib_classes
     elif class_type == "vertebrae":
         masks = list(class_map_5_parts["class_map_part_vertebrae"].values())
     elif class_type == "vertebrae_ribs":
-        masks = list(class_map_5_parts["class_map_part_vertebrae"].values()) + list(class_map_5_parts["class_map_part_ribs"].values())
+        masks = list(class_map_5_parts["class_map_part_vertebrae"].values()) + rib_classes
     elif class_type == "lung":
         masks = ["lung_upper_lobe_left", "lung_lower_lobe_left", "lung_upper_lobe_right",
                  "lung_middle_lobe_right", "lung_lower_lobe_right"]
@@ -383,21 +302,38 @@ def combine_masks(mask_dir, class_type):
         masks = ["femur_left", "femur_right", "hip_left", "hip_right"]
     elif class_type == "body":
         masks = ["body_trunc", "body_extremities"]
+    else:
+        masks = class_type
 
-    ref_img = None
-    for mask in masks:
-        if (mask_dir / f"{mask}.nii.gz").exists():
-            ref_img = nib.load(mask_dir / f"{masks[0]}.nii.gz")
-        else:
-            raise ValueError(f"Could not find {mask_dir / mask}.nii.gz. Did you run TotalSegmentator successfully?")
+    if mask_dir.is_file():
+        img, label_map = load_multilabel_nifti(mask_dir)  # label_map: {id:name}
+        label_map_inv = {name: id for id, name in label_map.items()}
+        target_label_ids = [label_map_inv[mask_name] for mask_name in masks]
+        img_data = img.get_fdata()
+        combined = np.zeros(img_data.shape, dtype=np.uint8)
+        for label_id in target_label_ids:
+            combined[img_data == label_id] = 1
+        combined_img = nib.Nifti1Image(combined, img.affine)
+    else:
+        ref_img = None
+        for mask in masks:
+            if (mask_dir / f"{mask}.nii.gz").exists():
+                ref_img = nib.load(mask_dir / f"{masks[0]}.nii.gz")
+            else:
+                raise ValueError(f"Could not find {mask_dir / mask}.nii.gz. Did you run TotalSegmentator successfully?")
 
-    combined = np.zeros(ref_img.shape, dtype=np.uint8)
-    for idx, mask in enumerate(masks):
-        if (mask_dir / f"{mask}.nii.gz").exists():
-            img = nib.load(mask_dir / f"{mask}.nii.gz").get_fdata()
-            combined[img > 0.5] = 1
+        combined = np.zeros(ref_img.shape, dtype=np.uint8)
+        for idx, mask in enumerate(masks):
+            if (mask_dir / f"{mask}.nii.gz").exists():
+                img = nib.load(mask_dir / f"{mask}.nii.gz").get_fdata()
+                combined[img > 0.5] = 1
 
-    return nib.Nifti1Image(combined, ref_img.affine)
+        combined_img = nib.Nifti1Image(combined, ref_img.affine)
+
+    if multilabel:
+        combined_img = add_label_map_to_nifti(combined_img, {1: class_type})
+
+    return combined_img
 
 
 def compress_nifti(file_in, file_out, dtype=np.int32, force_3d=True):

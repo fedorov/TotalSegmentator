@@ -11,17 +11,30 @@ jobs:
       matrix:
         python-version: ["3.10"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
       - name: Set up Python ${{matrix.python-version}}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{matrix.python-version}}
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest Cython fury
-          pip install torch==2.2.0 -f https://download.pytorch.org/whl/cpu
+          pip install pytest fury "uharfbuzz>=0.52,<0.56.1"
+          pip install torch==2.3.0 -f https://download.pytorch.org/whl/cpu
           pip install .
 
       - name: Run test script

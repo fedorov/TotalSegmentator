@@ -9,24 +9,90 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10"]  # save action minutes; not relevant: for open source unlimited minutes
+        python-version: ["3.12"]  # save action minutes; not relevant: for open source unlimited minutes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: false
+          haskell: false
+          large-packages: false
+          docker-images: false
+          swap-storage: false
+
       - name: Set up Python ${{matrix.python-version}}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{matrix.python-version}}
+          cache: 'pip'
 
+      - name: Install spine report system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libegl1-mesa-dev \
+            libgl1-mesa-dri \
+            libxcb-xfixes0-dev \
+            mesa-vulkan-drivers \
+            wkhtmltopdf \
+            xvfb
+          
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest Cython fury xgboost
-          pip install torch==2.1.0 -f https://download.pytorch.org/whl/cpu
+          pip install pytest fury "uharfbuzz>=0.52,<0.56.1" xgboost
+          pip install torch==2.6.0 -f https://download.pytorch.org/whl/cpu
+          pip install timm monai
           pip install .
 
       - name: Run test script
-        run: ./tests/tests.sh
+        run: ./tests/tests.sh ${{ secrets.TOTALSEGMENTATOR_LICENSE }}
         shell: bash
+
+      - name: Run spine report tests
+        run: pytest -v tests/test_spine_report.py
+
+      - name: Run aorta report tests
+        run: pytest -v tests/test_aorta_report.py
+
+      - name: Run pulmonary report tests
+        run: pytest -v tests/test_pulmonary_report.py
+
+  rendering-compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - fury-version: "fury<2"
+            numpy-version: "numpy<2"
+            pytest_prefix: "xvfb-run -a"
+          - fury-version: "fury>=2"
+            numpy-version: "numpy>=2"
+            pytest_prefix: ""
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install rendering test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libegl1-mesa-dev \
+            libgl1-mesa-dri \
+            libxcb-xfixes0-dev \
+            mesa-vulkan-drivers \
+            xvfb
+          python -m pip install --upgrade pip
+          pip install pytest scipy pillow scikit-image "${{ matrix.numpy-version }}" "${{ matrix.fury-version }}" "uharfbuzz>=0.52,<0.56.1"
+          pip install --no-deps .
+      - name: Test FURY rendering compatibility
+        run: ${{ matrix.pytest_prefix }} pytest -v tests/test_rendering.py
 
   # upload-dockerhub:
   #   runs-on: ubuntu-latest
@@ -36,7 +102,7 @@ jobs:
   #     matrix:
   #       python-version: ["3.8"]
   #   steps:
-  #     - uses: actions/checkout@v4
+  #     - uses: actions/checkout@v7
   #     - name: Check disk space
   #       run: df -h
   #     - name: Login to Docker Hub

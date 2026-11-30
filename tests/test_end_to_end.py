@@ -45,6 +45,15 @@ class test_end_to_end(unittest.TestCase):
         images_equal = dice > 0.99
         self.assertTrue(images_equal, f"multilabel prediction not correct (dice: {dice:.6f})")
 
+    def test_prediction_multilabel_high_order(self):
+        img_ref = nib.load("tests/reference_files/example_seg.nii.gz").get_fdata()
+        img_new = nib.load("tests/unittest_prediction_high_order.nii.gz").get_fdata()
+        dice = dice_score_multilabel(img_ref, img_new)
+        # Dice is roughly 0.87 in this test case, because higher order resampling changes segmentations quite a bit,
+        # especially on these small images.
+        images_equal = dice > 0.85
+        self.assertTrue(images_equal, f"multilabel prediction high order not correct (dice: {dice:.6f})")
+
     def test_prediction_multilabel_mr(self):
         img_ref = nib.load("tests/reference_files/example_seg_mr.nii.gz").get_fdata()
         img_new = nib.load("tests/unittest_prediction_mr.nii.gz").get_fdata()
@@ -100,7 +109,7 @@ class test_end_to_end(unittest.TestCase):
         self.assertTrue(images_equal, f"body_seg prediction fast not correct (dice: {dice:.6f})")
 
     def test_lung_vessels(self):
-        for roi in ["lung_trachea_bronchia", "lung_vessels"]:
+        for roi in ["lung_airways", "lung_airways_wall", "lung_arteries", "lung_veins"]:
             img_ref = nib.load(f"tests/reference_files/example_seg_lung_vessels/{roi}.nii.gz").get_fdata()
             img_new = nib.load(f"tests/unittest_prediction/{roi}.nii.gz").get_fdata()
             dice = dice_score(img_ref, img_new)
@@ -166,7 +175,15 @@ class test_end_to_end(unittest.TestCase):
         pred_ref = json.load(open("tests/reference_files/phase_prediction.json"))
         pred_new = json.load(open("tests/unittest_phase_prediction.json"))
         self.assertDictEqual(pred_ref, pred_new)
+
+    def test_body_stats_prediction(self):
+        pred_ref = json.load(open("tests/reference_files/body_stats_prediction.json"))
+        pred_new = json.load(open("tests/unittest_body_stats_prediction.json"))
+        self.assertDictEqual(pred_ref, pred_new)
         
+    def test_nnunet_prediction(self):
+        nnunet_output_exists = os.path.exists("tests/nnunet_input_files/example_ct_sm.nii.gz")
+        self.assertTrue(nnunet_output_exists, "A nnunet output file was not generated.")
 
 
 if __name__ == '__main__':

@@ -5,11 +5,11 @@ import json
 import string
 import time
 from pathlib import Path
-import pkg_resources
+import importlib.metadata
+import importlib.resources
 import platform
 
 import requests
-import torch
 
 
 def get_totalseg_dir():
@@ -73,17 +73,23 @@ def setup_totalseg(totalseg_id=None):
 
 
 def set_license_number(license_number, skip_validation=False):
-    if not skip_validation:
-        if not is_valid_license(license_number):
-            print("ERROR: Invalid license number. Please check your license number or contact support.")
-            sys.exit(1)
-
     totalseg_dir = get_totalseg_dir()
     totalseg_config_file = totalseg_dir / "config.json"
 
     if totalseg_config_file.exists():
         with open(totalseg_config_file) as f:
             config = json.load(f)
+        if config.get("license_number") == license_number:
+            return
+    else:
+        config = None
+
+    if not skip_validation:
+        if not is_valid_license(license_number):
+            print("ERROR: Invalid license number. Please check your license number or contact support.")
+            sys.exit(1)
+
+    if config is not None:
         config["license_number"] = license_number
         with open(totalseg_config_file, "w") as f:
             json.dump(config, f, indent=4)
@@ -105,7 +111,7 @@ def get_license_number():
 
 def is_valid_license(license_number):
     try:
-        url = "http://backend.totalsegmentator.com:80/"
+        url = "https://backend.totalsegmentator.com:443/"
         r = requests.post(url + "is_valid_license_number",
                           json={"license_number": license_number}, timeout=5)
         if r.ok:
@@ -119,6 +125,7 @@ def is_valid_license(license_number):
         return False
 
 
+# currently not used anywhere
 def has_valid_license():
     totalseg_dir = get_totalseg_dir()
     totalseg_config_file = totalseg_dir / "config.json"
@@ -138,7 +145,7 @@ def has_valid_license():
         return "invalid_license", f"ERROR: Invalid license number ({license_number}). Please check your license number or contact support."
 
 
-# Online check if license number is in config; do not do web request
+# Used in python_api
 def has_valid_license_offline():
     totalseg_dir = get_totalseg_dir()
     totalseg_config_file = totalseg_dir / "config.json"
@@ -170,10 +177,21 @@ def increase_prediction_counter():
         return config
 
 
+def get_config():
+    totalseg_dir = get_totalseg_dir()
+    totalseg_config_file = totalseg_dir / "config.json"
+    if totalseg_config_file.exists():
+        with open(totalseg_config_file) as f:
+            config = json.load(f)
+        return config
+    else:
+        return None
+
+
 def get_version():
     try:
-        return pkg_resources.get_distribution("TotalSegmentator").version
-    except pkg_resources.DistributionNotFound:
+        return importlib.metadata.version("TotalSegmentator")
+    except importlib.metadata.PackageNotFoundError:
         return "unknown"
 
 
@@ -209,8 +227,9 @@ def send_usage_stats(config, params):
         license_number = get_license_number()
 
         try:
+            import torch
             st = time.time()
-            url = "http://backend.totalsegmentator.com:80/"
+            url = "https://stats.totalsegmentator.com:443/"
             r = requests.post(url + "log_totalseg_run",
                               json={"totalseg_id": config["totalseg_id"],
                                     "prediction_counter": config["prediction_counter"],
@@ -227,6 +246,34 @@ def send_usage_stats(config, params):
                                     "python_version": sys.version,
                                     "cuda_available": torch.cuda.is_available(),
                                     "license_number": license_number
+                                    }, timeout=5)
+            # if r.ok:
+            #     print(f"status: {r.json()['status']}")
+            # else:
+            #     print(f"status code: {r.status_code}")
+            #     print(f"message: {r.json()['message']}")
+            # print(f"Request took {time.time()-st:.3f}s")
+        except Exception as e:
+            # print(f"An Exception occurred: {e}")
+            pass
+
+
+def send_usage_stats_application(application_name):
+    config = get_config()
+    if config is not None and config["send_usage_stats"]:
+
+        try:
+            import torch
+            st = time.time()
+            url = "https://stats.totalsegmentator.com:443/"
+            r = requests.post(url + "log_totalseg_application_run",
+                              json={"totalseg_id": config["totalseg_id"],
+                                    "application": application_name,
+                                    "platform": platform.system(),
+                                    "machine": platform.machine(),
+                                    "version": get_version(),
+                                    "python_version": sys.version,
+                                    "cuda_available": torch.cuda.is_available()
                                     }, timeout=5)
             # if r.ok:
             #     print(f"status: {r.json()['status']}")

@@ -14,14 +14,79 @@ from multiprocessing import Pool
 import tempfile
 import inspect
 import warnings
+import atexit
 
 import numpy as np
 import nibabel as nib
 from nibabel.nifti1 import Nifti1Image
-from p_tqdm import p_map
+# from p_tqdm import p_map
 import torch
 
 from totalsegmentator.libs import nostdout
+
+# --- monkey-patch snippet (custom trainers) --- #
+from nnunetv2.utilities.find_class_by_name import recursive_find_python_class
+try:
+    import nnunetv2.utilities.find_objects as nnunet_find_objects
+except ImportError:
+    nnunet_find_objects = None
+import nnunetv2.inference.predict_from_raw_data as nnunet_predict_from_raw_data
+from totalsegmentator.custom_trainers import (nnUNetTrainer_MOSAIC_1k_QuarterLR_NoMirroring,
+                                              nnUNetTrainerDiceTopK10Loss_2000epochs,
+                                              nnUNetTrainerSkeletonRecall)
+from totalsegmentator.nnunet_runtime_patches import patch_nnunet_cropped_logits_resampling
+from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+from nnunetv2.training.nnUNetTrainer.variants.data_augmentation.nnUNetTrainerNoMirroring import (
+    nnUNetTrainerNoMirroring,
+    nnUNetTrainer_onlyMirror01,
+)
+from nnunetv2.training.nnUNetTrainer.variants.data_augmentation.nnUNetTrainerDAOrd0 import (
+    nnUNetTrainer_DASegOrd0,
+    nnUNetTrainer_DASegOrd0_NoMirroring,
+)
+from nnunetv2.training.nnUNetTrainer.variants.training_length.nnUNetTrainer_Xepochs_NoMirroring import (
+    nnUNetTrainer_2000epochs_NoMirroring,
+    nnUNetTrainer_4000epochs_NoMirroring,
+)
+
+# Resolve trainers used by TotalSegmentator by direct import. nnU-Net's recursive
+# module walk can import unrelated trainer packages (e.g. primus) and abort the
+# whole prediction if one of those imports fails.
+known_trainers = {
+    "nnUNetTrainer": nnUNetTrainer,
+    "nnUNetTrainerNoMirroring": nnUNetTrainerNoMirroring,
+    "nnUNetTrainer_onlyMirror01": nnUNetTrainer_onlyMirror01,
+    "nnUNetTrainer_DASegOrd0": nnUNetTrainer_DASegOrd0,
+    "nnUNetTrainer_DASegOrd0_NoMirroring": nnUNetTrainer_DASegOrd0_NoMirroring,
+    "nnUNetTrainer_2000epochs_NoMirroring": nnUNetTrainer_2000epochs_NoMirroring,
+    "nnUNetTrainer_4000epochs_NoMirroring": nnUNetTrainer_4000epochs_NoMirroring,
+    "nnUNetTrainer_MOSAIC_1k_QuarterLR_NoMirroring": nnUNetTrainer_MOSAIC_1k_QuarterLR_NoMirroring,
+    "nnUNetTrainerDiceTopK10Loss_2000epochs": nnUNetTrainerDiceTopK10Loss_2000epochs,
+    "nnUNetTrainerSkeletonRecall": nnUNetTrainerSkeletonRecall,
+}
+
+
+def recursive_find_python_class_custom(folder: str, class_name: str, current_module: str, *args, **kwargs):
+    if class_name in known_trainers:
+        return known_trainers[class_name]
+    return recursive_find_python_class(folder, class_name, current_module, *args, **kwargs)
+
+
+if nnunet_find_objects is not None:
+    recursive_find_trainer_class_by_name = nnunet_find_objects.recursive_find_trainer_class_by_name
+
+    def recursive_find_trainer_class_by_name_custom(trainer_name: str):
+        if trainer_name in known_trainers:
+            return known_trainers[trainer_name]
+        return recursive_find_trainer_class_by_name(trainer_name)
+
+    nnunet_find_objects.recursive_find_trainer_class_by_name = recursive_find_trainer_class_by_name_custom
+    nnunet_predict_from_raw_data.recursive_find_trainer_class_by_name = recursive_find_trainer_class_by_name_custom
+
+# monkey-patch
+nnunet_predict_from_raw_data.recursive_find_python_class = recursive_find_python_class_custom
+# --- now we have included custom trainers into the nnUNetv2 basic package --- #
+patch_nnunet_cropped_logits_resampling()
 
 # nnUNet 2.1
 # with nostdout():
@@ -31,25 +96,28 @@ from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
 from nnunetv2.utilities.file_path_utilities import get_output_folder
 
-from totalsegmentator.map_to_binary import class_map, class_map_5_parts, class_map_parts_mr, class_map_parts_headneck_muscles
-from totalsegmentator.map_to_binary import map_taskid_to_partname_mr, map_taskid_to_partname_ct, map_taskid_to_partname_headneck_muscles
+from totalsegmentator.map_to_binary import class_map, class_map_5_parts, class_map_5_parts_total_v3, class_map_parts_mr, class_map_parts_headneck_muscles
+from totalsegmentator.map_to_binary import map_taskid_to_partname_mr, map_taskid_to_partname_ct, map_taskid_to_partname_ct_v3, map_taskid_to_partname_headneck_muscles
 from totalsegmentator.alignment import as_closest_canonical_nifti, undo_canonical_nifti
 from totalsegmentator.alignment import as_closest_canonical, undo_canonical
 from totalsegmentator.resampling import change_spacing
 from totalsegmentator.libs import combine_masks, compress_nifti, check_if_shape_and_affine_identical, reorder_multilabel_like_v1
-from totalsegmentator.dicom_io import dcm_to_nifti, save_mask_as_rtstruct
+from totalsegmentator.dicom_io import dcm_to_nifti, save_mask_as_rtstruct, save_mask_as_dicomseg
 from totalsegmentator.cropping import crop_to_mask_nifti, undo_crop_nifti
 from totalsegmentator.cropping import crop_to_mask, undo_crop
 from totalsegmentator.postprocessing import remove_outside_of_mask, extract_skin, remove_auxiliary_labels
 from totalsegmentator.postprocessing import keep_largest_blob_multilabel, remove_small_blobs_multilabel
+from totalsegmentator.postprocessing import postprocess_vertebrae_pp
+from totalsegmentator.postprocessing import refine_vertebrae_pp_with_body_mask
 from totalsegmentator.nifti_ext_header import save_multilabel_nifti, add_label_map_to_nifti
 from totalsegmentator.statistics import get_basic_statistics
 
 # Hide nnunetv2 warning: Detected old nnU-Net plans format. Attempting to reconstruct network architecture...
 warnings.filterwarnings("ignore", category=UserWarning, module="nnunetv2")
+warnings.filterwarnings("ignore", category=FutureWarning, module="nnunetv2")  # ignore torch.load warning
 
 
-def _get_full_task_name(task_id: int, src: str="raw"):
+def get_full_task_name(task_id: int, src: str="raw"):
     if src == "raw":
         base = Path(os.environ['nnUNet_raw_data_base']) / "nnUNet_raw_data"
     elif src == "preprocessed":
@@ -78,6 +146,20 @@ def _get_full_task_name(task_id: int, src: str="raw"):
                 return dir
 
     raise ValueError(f"task_id {task_id} not found")
+
+
+def get_full_task_name_v2(task_id: int, src: str="raw"):
+    if src == "raw":
+        base = Path(os.environ['nnUNet_raw'])
+    elif src == "preprocessed":
+        base = Path(os.environ['nnUNet_preprocessed'])
+    elif src == "results":
+        base = Path(os.environ['nnUNet_results'])
+    dirs = [str(dir).split("/")[-1] for dir in base.glob("*")]
+    for dir in dirs:
+        if f"Dataset{task_id:03d}" in dir:
+            return dir
+    raise ValueError(f"dataset_id {task_id} not found")
 
 
 def contains_empty_img(imgs):
@@ -137,7 +219,7 @@ def nnUNet_predict(dir_in, dir_out, task_id, model="3d_fullres", folds=None,
     disable_mixed_precision = False
 
     task_id = int(task_id)
-    task_name = _get_full_task_name(task_id, src="results")
+    task_name = get_full_task_name(task_id, src="results")
 
     # trainer_class_name = default_trainer
     # trainer = trainer_class_name
@@ -156,17 +238,16 @@ def nnUNet_predict(dir_in, dir_out, task_id, model="3d_fullres", folds=None,
 def nnUNetv2_predict(dir_in, dir_out, task_id, model="3d_fullres", folds=None,
                      trainer="nnUNetTrainer", tta=False,
                      num_threads_preprocessing=3, num_threads_nifti_save=2,
-                     plans="nnUNetPlans", device="cuda", quiet=False, step_size=0.5):
+                     plans="nnUNetPlans", device="cuda", quiet=False, step_size=0.5,
+                     save_probabilities_path=None, use_cropped_logits_resampling=False):
     """
     Identical to bash function nnUNetv2_predict
-
-    folds:  folds to use for prediction. Default is None which means that folds will be detected
-            automatically in the model output folder.
-            for all folds: None
-            for only fold 0: [0]
     """
     dir_in = str(dir_in)
     dir_out = str(dir_out)
+
+    # if task_id in [291, 292, 293, 294, 295, 957]:
+    #     plans = "nnUNetResEncUNetLPlans_8"
 
     model_folder = get_output_folder(task_id, trainer, plans, model)
 
@@ -189,7 +270,10 @@ def nnUNetv2_predict(dir_in, dir_out, task_id, model="3d_fullres", folds=None,
         device = torch.device('mps')
     disable_tta = not tta
     verbose = False
-    save_probabilities = False
+    if save_probabilities_path is None:
+        save_probabilities = False
+    else:
+        save_probabilities = True
     continue_prediction = False
     chk = "checkpoint_final.pth"
     npp = num_threads_preprocessing
@@ -248,11 +332,21 @@ def nnUNetv2_predict(dir_in, dir_out, task_id, model="3d_fullres", folds=None,
         use_folds=folds,
         checkpoint_name=chk,
     )
+    # new nnunetv2 feature: keep dir_out empty to return predictions as return value
+    predict_kwargs = {}
+    if (use_cropped_logits_resampling and not save_probabilities
+            and supports_keyword_argument(predictor.predict_from_files, "use_cropped_logits_resampling")):
+        predict_kwargs["use_cropped_logits_resampling"] = True
     predictor.predict_from_files(dir_in, dir_out,
                                  save_probabilities=save_probabilities, overwrite=not continue_prediction,
                                  num_processes_preprocessing=npp, num_processes_segmentation_export=nps,
                                  folder_with_segs_from_prev_stage=prev_stage_predictions,
-                                 num_parts=num_parts, part_id=part_id)
+                                 num_parts=num_parts, part_id=part_id,
+                                 **predict_kwargs)
+
+    if save_probabilities:
+        shutil.copy(Path(dir_out) / "s01.npz", save_probabilities_path)
+        shutil.copy(Path(dir_out) / "s01.pkl", save_probabilities_path.with_suffix(".pkl"))
 
     # # Use numpy as input. TODO: In entire pipeline do not save to disk
     # input_image = nib.load(Path(dir_in) / "s01_0000.nii.gz")
@@ -292,11 +386,28 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                          crop_addon=[3,3,3], roi_subset=None, output_type="nifti",
                          statistics=False, quiet=False, verbose=False, test=0, skip_saving=False,
                          device="cuda", exclude_masks_at_border=True, no_derived_masks=False,
-                         v1_order=False, stats_aggregation="mean"):
+                         v1_order=False, stats_aggregation="mean", remove_small_blobs=False,
+                         normalized_intensities=False, higher_order_resampling_LEGACY=False,
+                         save_probabilities=None, cascade=None, remove_outside_mask=None, remove_outside_dilation=None,
+                         debug=False, save_lowres=False, resampling_order=1, plans="nnUNetPlans",
+                         vertebrae_body_mask=None, output_task_name=None, use_cropped_logits_resampling=False,
+                         statistics_extra=False):
     """
     crop: string or a nibabel image
     resample: None or float (target spacing for all dimensions) or list of floats
+    resampling_order: interpolation order for input image resampling
+    cascade: nibabel image or None
+
+    output_type may be a string or a list of strings (multi-output support)
     """
+    if output_task_name is None:
+        output_task_name = task_name
+
+    # Normalize output_type to list for internal processing
+    output_types = [output_type] if isinstance(output_type, str) else list(output_type)
+
+    use_gpu = str(device).startswith("cuda")
+
     if not isinstance(file_in, Nifti1Image):
         file_in = Path(file_in)
         if str(file_in).endswith(".nii") or str(file_in).endswith(".nii.gz"):
@@ -311,12 +422,20 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
         file_out = Path(file_out)
     multimodel = type(task_id) is list
 
-    if img_type == "nifti" and output_type == "dicom":
-        raise ValueError("To use output type dicom you also have to use a Dicom image as input.")
+    # Validate that DICOM output types are only used with DICOM input
+    if img_type == "nifti" and any(out_type in ["dicom_rtstruct", "dicom_seg"] for out_type in output_types):
+        raise ValueError("To use output type dicom_rtstruct or dicom_seg you also have to use a Dicom image as input.")
+
+    # If any dicom output selected enforce multilabel output
+    if any(out_type in ["dicom_rtstruct", "dicom_seg"] for out_type in output_types):
+        multilabel_image = True
 
     if task_name == "total":
         class_map_parts = class_map_5_parts
         map_taskid_to_partname = map_taskid_to_partname_ct
+    elif task_name == "total_v3":
+        class_map_parts = class_map_5_parts_total_v3
+        map_taskid_to_partname = map_taskid_to_partname_ct_v3
     elif task_name == "total_mr":
         class_map_parts = class_map_parts_mr
         map_taskid_to_partname = map_taskid_to_partname_mr
@@ -326,7 +445,19 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
     
     if type(resample) is float:
         resample = [resample, resample, resample]
+
+    if save_lowres and crop is not None:
+        raise ValueError("save_lowres is not supported together with cropping or roi_subset.")
     
+    if v1_order and task_name == "total":
+        label_map = class_map["total_v1"]
+    else:
+        label_map = class_map[output_task_name]
+    
+    # Keep only voxel values corresponding to the roi_subset
+    if roi_subset is not None:
+        label_map = {k: v for k, v in label_map.items() if v in roi_subset}
+            
     # for debugging
     # tmp_dir = file_in.parent / ("nnunet_tmp_" + ''.join(random.Random().choices(string.ascii_uppercase + string.digits, k=8)))
     # (tmp_dir).mkdir(exist_ok=True)
@@ -363,24 +494,54 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
         if len(img_in_orig.shape) > 3:
             print(f"WARNING: Input image has {len(img_in_orig.shape)} dimensions. Only using first three dimensions.")
             img_in_orig = nib.Nifti1Image(img_in_orig.get_fdata()[:,:,:,0], img_in_orig.affine)
+            
+        img_dtype = img_in_orig.get_data_dtype()
+        if img_dtype.fields is not None:
+            raise TypeError(f"Invalid dtype {img_dtype}. Expected a simple dtype, not a structured one.")
 
         # takes ~0.9s for medium image
         img_in = nib.Nifti1Image(img_in_orig.get_fdata(), img_in_orig.affine)  # copy img_in_orig
 
         if crop is not None:
             if type(crop) is str:
+                # This seems to never being used. Probably can be removed, but keep it to not run
+                # into unexpected errors.
+                print("DEPRECATION WARNING: Using crop as string is deprecated. Please use a nibabel image instead.")
                 if crop == "lung" or crop == "pelvis":
                     crop_mask_img = combine_masks(crop_path, crop)
                 else:
                     crop_mask_img = nib.load(crop_path / f"{crop}.nii.gz")
             else:
                 crop_mask_img = crop
-            img_in, bbox = crop_to_mask(img_in, crop_mask_img, addon=crop_addon, dtype=np.int32,
-                                      verbose=verbose)
+                
+            if crop_mask_img.get_fdata().sum() == 0:
+                if not quiet: 
+                    print("INFO: Crop is empty. Returning empty segmentation.")
+                img_out = nib.Nifti1Image(np.zeros(img_in.shape, dtype=np.uint8), img_in.affine)
+                img_out = add_label_map_to_nifti(img_out, label_map)
+                if file_out is not None:
+                    if multilabel_image:
+                        file_out.parent.mkdir(exist_ok=True, parents=True)
+                        nib.save(img_out, file_out)
+                    else:
+                        file_out.mkdir(exist_ok=True, parents=True)
+                        # Save an empty nifti for each roi in roi_subset
+                        empty_img = np.zeros(img_in.shape, dtype=np.uint8)
+                        for _, roi_name in label_map.items():
+                            nib.save(nib.Nifti1Image(empty_img, img_in.affine), file_out / f"{roi_name}.nii.gz")
+                        if nora_tag != "None":
+                            subprocess.call(f"/opt/nora/src/node/nora -p {nora_tag} --add {file_out} --addtag atlas", shell=True)
+                return img_out, img_in_orig, None
+                
+            img_in, bbox = crop_to_mask(img_in, crop_mask_img, addon=crop_addon, dtype=np.int32, verbose=verbose)
+            if cascade:
+                cascade, _ = crop_to_mask(cascade, crop_mask_img, addon=crop_addon, dtype=np.uint8, verbose=verbose)
             if not quiet:
                 print(f"  cropping from {crop_mask_img.shape} to {img_in.shape}")
 
         img_in = as_closest_canonical(img_in)
+        if cascade:
+            cascade = as_closest_canonical(cascade)
 
         if resample is not None:
             if not quiet: print("Resampling...")
@@ -388,7 +549,10 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
             img_in_shape = img_in.shape
             img_in_zooms = img_in.header.get_zooms()
             img_in_rsp = change_spacing(img_in, resample,
-                                        order=3, dtype=np.int32, nr_cpus=nr_threads_resampling)  # 4 cpus instead of 1 makes it a bit slower
+                                        order=resampling_order, dtype=np.int32, nr_cpus=nr_threads_resampling, use_gpu=use_gpu)  # 4 cpus instead of 1 makes it a bit slower
+            if cascade:
+                cascade = change_spacing(cascade, resample,
+                                         order=0, dtype=np.uint8, nr_cpus=nr_threads_resampling, use_gpu=use_gpu)
             if verbose:
                 print(f"  from shape {img_in.shape} to shape {img_in_rsp.shape}")
             if not quiet: print(f"  Resampled in {time.time() - st:.2f}s")
@@ -396,6 +560,9 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
             img_in_rsp = img_in
 
         nib.save(img_in_rsp, tmp_dir / "s01_0000.nii.gz")
+
+        if cascade:
+            nib.save(cascade, tmp_dir / "s01_0001.nii.gz")
 
         # todo important: change
         nr_voxels_thr = 512*512*900
@@ -407,6 +574,8 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
         do_triple_split = np.prod(ss) > nr_voxels_thr and ss[2] > 200 and multimodel
         if force_split:
             do_triple_split = True
+        if cascade:
+            do_triple_split = False
         if do_triple_split:
             if not quiet: print("Splitting into subparts...")
             img_parts = ["s01", "s02", "s03"]
@@ -420,11 +589,13 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
             nib.save(nib.Nifti1Image(img_in_rsp_data[:, :, third*2+1-margin:], img_in_rsp.affine),
                     tmp_dir / "s03_0000.nii.gz")
 
-        if task_name == "total" and resample is not None and resample[0] < 3.0:
-            # overall speedup for 15mm model roughly 11% (GPU) and 100% (CPU)
-            # overall speedup for  3mm model roughly  0% (GPU) and  10% (CPU)
-            # (dice 0.001 worse on test set -> ok)
-            # (for lung_trachea_bronchia somehow a lot lower dice)
+        # Use fewer overlapping tiles for every resolution variant of the total
+        # CT and MR models, including fast and fastest modes.
+        #   overall speedup for 15mm model roughly 11% (GPU) and 100% (CPU)
+        #   overall speedup for  3mm model roughly  0% (GPU) and  10% (CPU)
+        #   (dice 0.001 worse on test set -> ok)
+        #   (for lung_trachea_bronchia somehow a lot lower dice)
+        if task_name in ["total", "total_v3", "total_mr"]:
             step_size = 0.8
         else:
             step_size = 0.5
@@ -457,18 +628,35 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                 # Run several tasks and combine results into one segmentation
                 for idx, tid in enumerate(task_id):
                     if not quiet: print(f"Predicting part {idx+1} of {len(task_id)} ...")
-                    with nostdout(verbose):
-                        # nnUNet_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
-                        #                nr_threads_resampling, nr_threads_saving)
-                        nnUNetv2_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
-                                         nr_threads_resampling, nr_threads_saving,
-                                         device=device, quiet=quiet, step_size=step_size)
+                    try:
+                        with nostdout(verbose):
+                            # nnUNet_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
+                            #                nr_threads_resampling, nr_threads_saving)
+                            nnUNetv2_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
+                                             nr_threads_resampling, nr_threads_saving,
+                                             plans=plans, device=device, quiet=quiet, step_size=step_size,
+                                             save_probabilities_path=save_probabilities,
+                                             use_cropped_logits_resampling=use_cropped_logits_resampling)
+                    except Exception as e:
+                        if debug:
+                            print(f"Error during prediction for input: {file_in}, task: {task_name}, task_id: {tid}, part: {idx+1}/{len(task_id)}")
+                        raise
                     # iterate over models (different sets of classes)
+                    # Map part-model labels to the final TotalSegmentator labels with a
+                    # lookup table. This avoids per-label boolean masks and reduces
+                    # runtime for "total" from about 3min to 2min 45s.
+                    part_map = class_map_parts[map_taskid_to_partname[tid]]
+                    lut = np.zeros(max(part_map.keys()) + 1, dtype=np.uint8)
+                    for jdx, class_name in part_map.items():
+                        lut[jdx] = class_map_inv[class_name]
                     for img_part in img_parts:
                         (tmp_dir / f"{img_part}.nii.gz").rename(tmp_dir / "parts" / f"{img_part}_{tid}.nii.gz")
-                        seg = nib.load(tmp_dir / "parts" / f"{img_part}_{tid}.nii.gz").get_fdata()
-                        for jdx, class_name in class_map_parts[map_taskid_to_partname[tid]].items():
-                            seg_combined[img_part][seg == jdx] = class_map_inv[class_name]
+                        seg = np.asanyarray(nib.load(tmp_dir / "parts" / f"{img_part}_{tid}.nii.gz").dataobj).astype(np.uint8)
+
+                        if seg.size > 0 and seg.max() >= len(lut):
+                            lut = np.pad(lut, (0, int(seg.max()) + 1 - len(lut)), mode="constant")
+                        mapped_seg = lut[seg]
+                        np.copyto(seg_combined[img_part], mapped_seg, where=mapped_seg != 0)
                 # iterate over subparts of image
                 for img_part in img_parts:
                     nib.save(nib.Nifti1Image(seg_combined[img_part], img_in_rsp.affine), tmp_dir / f"{img_part}.nii.gz")
@@ -478,12 +666,19 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
         else:
             if not quiet: print("Predicting...")
             if test == 0:
-                with nostdout(verbose):
-                    # nnUNet_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
-                    #                nr_threads_resampling, nr_threads_saving)
-                    nnUNetv2_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
-                                     nr_threads_resampling, nr_threads_saving,
-                                     device=device, quiet=quiet, step_size=step_size)
+                try:
+                    with nostdout(verbose):
+                        # nnUNet_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
+                        #                nr_threads_resampling, nr_threads_saving)
+                        nnUNetv2_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
+                                         nr_threads_resampling, nr_threads_saving,
+                                         plans=plans, device=device, quiet=quiet, step_size=step_size,
+                                         save_probabilities_path=save_probabilities,
+                                         use_cropped_logits_resampling=use_cropped_logits_resampling)
+                except Exception as e:
+                    if debug:
+                        print(f"Error during prediction for input: {file_in}, task: {task_name}, task_id: {task_id}")
+                    raise
             # elif test == 2:
             #     print("WARNING: Using reference seg instead of prediction for testing.")
             #     shutil.copy(Path("tests") / "reference_files" / "example_seg_fast.nii.gz", tmp_dir / f"s01.nii.gz")
@@ -513,22 +708,46 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
 
         if task_name == "body":
             vox_vol = np.prod(img_pred.header.get_zooms())
-            size_thr_mm3 = 50000 / vox_vol
+            size_thr_mm3 = 50000
             img_pred_pp = remove_small_blobs_multilabel(img_pred.get_fdata().astype(np.uint8),
                                                         class_map[task_name], ["body_extremities"],
-                                                        interval=[size_thr_mm3, 1e10], debug=False, quiet=quiet)
+                                                        interval=[size_thr_mm3/vox_vol, 1e10], debug=False, quiet=quiet)
             img_pred = nib.Nifti1Image(img_pred_pp, img_pred.affine)
 
-        if preview:
+        if task_name == "vertebrae_pp":
+            voxel_spacing = img_pred.header.get_zooms()
+            vox_vol = np.prod(img_pred.header.get_zooms())
+            img_pred_pp = postprocess_vertebrae_pp(img_pred.get_fdata().astype(np.uint8),
+                                                   class_map[task_name], voxel_volume=vox_vol,
+                                                   voxel_spacing=voxel_spacing, verbose=verbose)
+            img_pred = nib.Nifti1Image(img_pred_pp, img_pred.affine)
+        
+        # General postprocessing    
+        if remove_small_blobs:
+            if not quiet: print("Removing small blobs...")
+            st = time.time()
+            vox_vol = np.prod(img_pred.header.get_zooms())
+            size_thr_mm3 = 200 if remove_small_blobs is True else remove_small_blobs
+            img_pred_pp = remove_small_blobs_multilabel(img_pred.get_fdata().astype(np.uint8),
+                                                        class_map[task_name], list(class_map[task_name].values()),
+                                                        interval=[size_thr_mm3/vox_vol, 1e10], debug=False, quiet=quiet)  # ~24s
+            img_pred = nib.Nifti1Image(img_pred_pp, img_pred.affine)
+            if not quiet: print(f"  Removed in {time.time() - st:.2f}s")
+
+        preview_after_refinement = preview and output_task_name == "vertebrae_pp_refined" and vertebrae_body_mask is not None
+        if preview and not preview_after_refinement:
             from totalsegmentator.preview import generate_preview
             # Generate preview before upsampling so it is faster and still in canonical space
             # for better orientation.
             if not quiet: print("Generating preview...")
-            st = time.time()
-            smoothing = 20
-            preview_dir = file_out.parent if multilabel_image else file_out
-            generate_preview(img_in_rsp, preview_dir / f"preview_{task_name}.png", img_pred.get_fdata(), smoothing, task_name)
-            if not quiet: print(f"  Generated in {time.time() - st:.2f}s")
+            if file_out is None:
+                print("WARNING: No output directory specified. Skipping preview generation.")
+            else:
+                st = time.time()
+                smoothing = 20
+                preview_dir = file_out.parent if multilabel_image else file_out
+                generate_preview(img_in_rsp, preview_dir / f"preview_{output_task_name}.png", img_pred.get_fdata(), smoothing, output_task_name)
+                if not quiet: print(f"  Generated in {time.time() - st:.2f}s")
 
         # Statistics calculated on the 3mm downsampled image are very similar to statistics
         # calculated on the original image. Volume often completely identical. For intensity
@@ -541,25 +760,67 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
         if statistics:
             if not quiet: print("Calculating statistics fast...")
             st = time.time()
-            if file_out is not None:
-                stats_dir = file_out.parent if multilabel_image else file_out
+            # Check if statistics is a custom path (string or Path) rather than just True
+            if isinstance(statistics, (str, Path)):
+                stats_file = Path(statistics).absolute()
+            elif file_out is not None:
+                # For DICOM output types, file_out is always a file path, so use parent directory
+                if output_type in ["dicom_seg", "dicom_rtstruct"]:
+                    stats_dir = file_out.parent
+                else:
+                    stats_dir = file_out.parent if multilabel_image else file_out
                 stats_dir.mkdir(exist_ok=True)
                 stats_file = stats_dir / "statistics.json"
             else:
                 stats_file = None
             stats = get_basic_statistics(img_pred.get_fdata(), img_in_rsp, stats_file, 
-                                         quiet, task_name, exclude_masks_at_border, roi_subset,
-                                         metric=stats_aggregation)
+                                         quiet, output_task_name, exclude_masks_at_border, roi_subset,
+                                         metric=stats_aggregation, 
+                                         normalized_intensities=normalized_intensities,
+                                         extra_metrics=statistics_extra)
             if not quiet: print(f"  calculated in {time.time()-st:.2f}s")
 
-        if resample is not None:
+        if resample is not None and not save_lowres:
             if not quiet: print("Resampling...")
             if verbose: print(f"  back to original shape: {img_in_shape}")
             # Use force_affine otherwise output affine sometimes slightly off (which then is even increased
             # by undo_canonical)
-            img_pred = change_spacing(img_pred, resample, img_in_shape,
-                                      order=0, dtype=np.uint8, nr_cpus=nr_threads_resampling,
-                                      force_affine=img_in.affine)
+
+            st_resampling = time.time()
+            # Advantage of crop_resample: Will resample multilabel masks as cropped one-hot masks and then high order
+            # resampling (= smoother) is possible. By using crop it only uses slightly more memory than order=0 and
+            # with nr=4 only a bit more runtime than order=0.
+            if higher_order_resampling_LEGACY:
+                if roi_subset is not None:
+                    img_data_tmp = img_pred.get_fdata()
+                    img_data_tmp *= np.isin(img_data_tmp, list(label_map.keys()))
+                    img_pred = nib.Nifti1Image(img_data_tmp, img_pred.affine)
+            
+                # Order:
+                # 0: roughy and uneven
+                # 1: best (smoothest)
+                # 2: somehow more uneven again
+                # 3: identical to 2
+                #
+                # Upsampling time (big CT image with total task):
+                # -nr 1: 59s, 11010MB
+                # -nr 4: 26s, 11130MB
+                # -nr 8: 18s, 11160MB
+                # Memory consumption stays almost identical to nearest neighbor resampling even for higher nr.
+                # This is possible due to cropped one-hot resampling.
+                img_pred = change_spacing(img_pred, resample, img_in_shape,
+                                          order=1, dtype=np.uint8, nr_cpus=nr_threads_resampling,
+                                          force_affine=img_in.affine, crop_resample=True, use_gpu=use_gpu)
+            else:
+                # Upsampling time: 
+                # -nr=1: 7s, 11000MB
+                img_pred = change_spacing(img_pred, resample, img_in_shape,
+                                        order=0, dtype=np.uint8, nr_cpus=nr_threads_resampling,
+                                        force_affine=img_in.affine, use_gpu=use_gpu)
+            if not quiet: print(f"  Resampled in {time.time() - st_resampling:.2f}s")
+        elif save_lowres and not quiet:
+            zooms = tuple(round(float(z), 2) for z in img_pred.header.get_zooms()[:3])
+            print(f"Saving at model resolution {zooms} mm without upsampling to input resolution.")
 
         if verbose: print("Undoing canonical...")
         img_pred = undo_canonical(img_pred, img_in_orig)
@@ -568,85 +829,133 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
             if verbose: print("Undoing cropping...")
             img_pred = undo_crop(img_pred, img_in_orig, bbox)
 
-        check_if_shape_and_affine_identical(img_in_orig, img_pred)
+        if not save_lowres:
+            check_if_shape_and_affine_identical(img_in_orig, img_pred)
 
         img_data = img_pred.get_fdata().astype(np.uint8)
         if save_binary:
             img_data = (img_data > 0).astype(np.uint8)
 
+        if output_task_name == "vertebrae_pp_refined" and vertebrae_body_mask is not None:
+            if verbose:
+                print("Applying vertebrae_pp_refined postprocessing...")
+            body_data = vertebrae_body_mask.get_fdata().astype(np.uint8)
+            img_data = refine_vertebrae_pp_with_body_mask(img_data, body_data, label_map,
+                                                          voxel_spacing=img_in_orig.header.get_zooms(),
+                                                          dilation_mm=2, verbose=verbose)
+
         # Reorder labels if needed
         if v1_order and task_name == "total":
             img_data = reorder_multilabel_like_v1(img_data, class_map["total"], class_map["total_v1"])
-            label_map = class_map["total_v1"]
-        else:
-            label_map = class_map[task_name]
 
         # Keep only voxel values corresponding to the roi_subset
         if roi_subset is not None:
-            label_map = {k: v for k, v in label_map.items() if v in roi_subset}
             img_data *= np.isin(img_data, list(label_map.keys()))
+
+        # Apply remove_outside postprocessing
+        if remove_outside_dilation is not None:
+            if not quiet: print("Applying postprocessing: remove outside of crop mask...")
+            st = time.time()
+            remove_outside_dilation_vx = int(remove_outside_dilation / np.mean(img_in_orig.header.get_zooms()))
+            img_data = remove_outside_of_mask(img_data, remove_outside_mask.get_fdata(), addon=remove_outside_dilation_vx)
+            if not quiet: print(f"  Applied in {time.time() - st:.2f}s")
 
         # Prepare output nifti
         # Copy header to make output header exactly the same as input. But change dtype otherwise it will be
         # float or int and therefore the masks will need a lot more space.
         # (infos on header: https://nipy.org/nibabel/nifti_images.html)
-        new_header = img_in_orig.header.copy()
+        new_header = img_pred.header.copy() if save_lowres else img_in_orig.header.copy()
         new_header.set_data_dtype(np.uint8)
         img_out = nib.Nifti1Image(img_data, img_pred.affine, new_header)
         img_out = add_label_map_to_nifti(img_out, label_map)
+
+        if preview_after_refinement:
+            from totalsegmentator.preview import generate_preview
+            if not quiet: print("Generating preview...")
+            if file_out is None:
+                print("WARNING: No output directory specified. Skipping preview generation.")
+            else:
+                st = time.time()
+                smoothing = 20
+                preview_dir = file_out.parent if multilabel_image else file_out
+                generate_preview(img_in_orig, preview_dir / f"preview_{output_task_name}.png", img_data, smoothing, output_task_name)
+                if not quiet: print(f"  Generated in {time.time() - st:.2f}s")
 
         if file_out is not None and skip_saving is False:
             if not quiet: print("Saving segmentations...")
 
             # Select subset of classes if required
-            selected_classes = class_map[task_name]
+            selected_classes = class_map[output_task_name]
             if roi_subset is not None:
                 selected_classes = {k:v for k, v in selected_classes.items() if v in roi_subset}
 
-            if output_type == "dicom":
-                file_out.mkdir(exist_ok=True, parents=True)
-                save_mask_as_rtstruct(img_data, selected_classes, file_in_dcm, file_out / "segmentations.dcm")
-            else:
-                st = time.time()
-                if multilabel_image:
-                    file_out.parent.mkdir(exist_ok=True, parents=True)
+            # Multi-output saving logic
+            if len(output_types) > 1:
+                # Derive base directory
+                base_dir = file_out if file_out.is_dir() else file_out.parent
+                base_dir.mkdir(exist_ok=True, parents=True)
+                # Determine a base name for files
+                if file_out.is_dir():
+                    base_name = f"{output_task_name}_segmentation"
                 else:
-                    file_out.mkdir(exist_ok=True, parents=True)
-                if multilabel_image:
-                    nib.save(img_out, file_out)
-                    if nora_tag != "None":
-                        subprocess.call(f"/opt/nora/src/node/nora -p {nora_tag} --add {file_out} --addtag atlas", shell=True)
-                else:  # save each class as a separate binary image
-                    file_out.mkdir(exist_ok=True, parents=True)
+                    base_name = file_out.stem.split('.')[0]  # file_out may be a file specifying one of the outputs
+                
+                # DELETE
+                # Only create temporary nifti if needed later (either for binary decomposition or explicit nifti output)
+                # need_tmp_nifti = ("nifti" in output_types) or (not multilabel_image and any(out_type.startswith("dicom") for out_type in output_types))
+                # if need_tmp_nifti:
+                #     nib.save(img_out, base_dir / f"{base_name}_multilabel_tmp.nii.gz")
 
-                    if np.prod(img_data.shape) > 512*512*1000:
-                        print("Shape of output image is very big. Setting nr_threads_saving=1 to save memory.")
-                        nr_threads_saving = 1
-
-                    # Code for single threaded execution  (runtime:24s)
-                    if nr_threads_saving == 1:
-                        for k, v in selected_classes.items():
-                            binary_img = img_data == k
-                            output_path = str(file_out / f"{v}.nii.gz")
-                            nib.save(nib.Nifti1Image(binary_img.astype(np.uint8), img_pred.affine, new_header), output_path)
-                            if nora_tag != "None":
-                                subprocess.call(f"/opt/nora/src/node/nora -p {nora_tag} --add {output_path} --addtag mask", shell=True)
+                for out_type in output_types:
+                    if out_type == "nifti":
+                        nifti_path = base_dir / f"{base_name}.nii.gz"
+                        nib.save(img_out, nifti_path)
+                    elif out_type == "dicom_rtstruct":
+                        rtstruct_path = base_dir / f"{base_name}_rtstruct.dcm"
+                        save_mask_as_rtstruct(img_data, selected_classes, file_in_dcm, rtstruct_path)
+                    elif out_type == "dicom_seg":
+                        seg_path = base_dir / f"{base_name}_seg.dcm"
+                        save_mask_as_dicomseg(img_data, selected_classes, file_in_dcm, seg_path, img_out.affine, use_gpu=use_gpu)
                     else:
-                        # Code for multithreaded execution
-                        #   Speed with different number of threads:
-                        #   1: 46s, 2: 24s, 6: 11s, 10: 8s, 14: 8s
-                        nib.save(img_pred, tmp_dir / "s01.nii.gz")
-                        _ = p_map(partial(save_segmentation_nifti, tmp_dir=tmp_dir, file_out=file_out, nora_tag=nora_tag, header=new_header, task_name=task_name, quiet=quiet),
-                                selected_classes.items(), num_cpus=nr_threads_saving, disable=quiet)
+                        # future types can be added here
+                        pass
+            else:
+                # Original single-output behavior
+                single_ot = output_types[0]
+                if single_ot == "dicom_rtstruct":
+                    save_mask_as_rtstruct(img_data, selected_classes, file_in_dcm, file_out)
+                elif single_ot == "dicom_seg":
+                    save_mask_as_dicomseg(img_data, selected_classes, file_in_dcm, file_out, img_out.affine, use_gpu=use_gpu)
+                else:
+                    st = time.time()
+                    out_dir = file_out.parent if multilabel_image else file_out
+                    out_dir.mkdir(exist_ok=True, parents=True)
 
-                        # Multihreaded saving with same functions as in nnUNet -> same speed as p_map
-                        # pool = Pool(nr_threads_saving)
-                        # results = []
-                        # for k, v in selected_classes.items():
-                        #     results.append(pool.starmap_async(save_segmentation_nifti, ((k, v, tmp_dir, file_out, nora_tag),) ))
-                        # _ = [i.get() for i in results]  # this actually starts the execution of the async functions
-                        # pool.close()
-                        # pool.join()
+                    if multilabel_image:
+                        nib.save(img_out, file_out)
+                        if nora_tag != "None":
+                            subprocess.call(f"/opt/nora/src/node/nora -p {nora_tag} --add {file_out} --addtag atlas", shell=True)
+                    else:  # save each class as a separate binary image
+                        if np.prod(img_data.shape) > 512*512*1000:
+                            print("Shape of output image is very big. Setting nr_threads_saving=1 to save memory.")
+                            nr_threads_saving = 1
+
+                        if nr_threads_saving == 1:
+                            for k, v in selected_classes.items():
+                                binary_img = img_data == k
+                                output_path = str(file_out / f"{v}.nii.gz")
+                                nib.save(nib.Nifti1Image(binary_img.astype(np.uint8), img_pred.affine, new_header), output_path)
+                                if nora_tag != "None":
+                                    subprocess.call(f"/opt/nora/src/node/nora -p {nora_tag} --add {output_path} --addtag mask", shell=True)
+                        else:
+                            nib.save(img_pred, tmp_dir / "s01.nii.gz")  # needed inside of threads
+                            pool = Pool(nr_threads_saving)
+                            results = []
+                            for k, v in selected_classes.items():
+                                results.append(pool.starmap_async(save_segmentation_nifti, [((k, v), tmp_dir, file_out, nora_tag, new_header, output_task_name, quiet)]))
+                            _ = [i.get() for i in results]
+                            pool.close()
+                            pool.join()
             if not quiet: print(f"  Saved in {time.time() - st:.2f}s")
 
             # Postprocessing single files
@@ -674,4 +983,3 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                 nib.save(skin, file_out / "skin.nii.gz")
 
     return img_out, img_in_orig, stats
-

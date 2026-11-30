@@ -8,12 +8,15 @@ import gc
 
 import nibabel as nib
 import numpy as np
-import pandas as pd
-from tqdm import tqdm
-from fury import window, actor, ui, io, utils
+from fury import window
 
-from totalsegmentator.vtk_utils import contour_from_roi_smooth, plot_mask
 from totalsegmentator.map_to_binary import class_map
+from totalsegmentator.rendering import (
+    fury_display_context,
+    plot_mask,
+    save_scene,
+    volume_slice,
+)
 
 
 np.random.seed(1234)   # only set for numpy, not for random, because this would lead to same tmp directories for xvfb
@@ -62,14 +65,10 @@ roi_groups = {
         ["humerus_left", "humerus_right", "femur_left", "femur_right", 
         "hip_left", "hip_right", "sacrum",
         "vertebrae", "intervertebral_discs",
-        "fibula", "tibia",
         "autochthon_left", "autochthon_right", "iliopsoas_left", "iliopsoas_right",
         "gluteus_medius_left", "gluteus_medius_right", "gluteus_minimus_left", "gluteus_minimus_right",
-        "gluteus_maximus_left", "gluteus_maximus_right",
-        "quadriceps_femoris_left", "quadriceps_femoris_right", 
-        "thigh_medial_compartment_left", "thigh_medial_compartment_right", 
-        "thigh_posterior_compartment_left", "thigh_posterior_compartment_right", 
-        "sartorius_left", "sartorius_right"],
+        "gluteus_maximus_left", "gluteus_maximus_right", 
+        "scapula_left", "scapula_right", "clavicula_left", "clavicula_right"],
         ["iliac_artery_left", "iliac_artery_right", "iliac_vena_left", "iliac_vena_right",
         "aorta", "inferior_vena_cava", "portal_vein_and_splenic_vein",
         "heart", "esophagus", "stomach", "duodenum", "colon", "small_bowel", "urinary_bladder"],
@@ -80,6 +79,12 @@ roi_groups = {
         "brain", "prostate", "spinal_cord"],
     ],
     "lung_vessels": [
+        ["lung_airways"],
+        ["lung_airways_wall"],
+        ["lung_arteries"],
+        ["lung_veins"]
+    ],
+    "lung_vessels_LEGACY": [
         ["lung_trachea_bronchia"],
         ["lung_vessels"]
     ],
@@ -95,8 +100,19 @@ roi_groups = {
     "coronary_arteries": [
         ["coronary_arteries"]
     ],
+    "coronary_arteries_LEGACY": [
+        ["coronary_arteries"]
+    ],
     "body": [
         ["body_trunc", "body_extremities"]
+    ],
+    "body_mr": [
+        ["body_trunc", "body_extremities"]
+    ],
+    "vertebrae_mr": [
+        ["sacrum", "vertebrae_L5", "vertebrae_L4", "vertebrae_L3", "vertebrae_L2", "vertebrae_L1", "vertebrae_T12", "vertebrae_T11", "vertebrae_T10", 
+         "vertebrae_T9", "vertebrae_T8", "vertebrae_T7", "vertebrae_T6", "vertebrae_T5", "vertebrae_T4", "vertebrae_T3", "vertebrae_T2", "vertebrae_T1", 
+         "vertebrae_C7", "vertebrae_C6", "vertebrae_C5", "vertebrae_C4", "vertebrae_C3", "vertebrae_C2", "vertebrae_C1"]
     ],
     "pleural_pericard_effusion": [
         ["pleural_effusion", "pericardial_effusion"]
@@ -105,7 +121,13 @@ roi_groups = {
         ["liver_vessels", "liver_tumor"]
     ],
     "vertebrae_body": [
-        ["vertebrae_body"]
+        ["vertebrae_body", "intervertebral_discs"]
+    ],
+    "vertebrae_pp": [
+        ["vertebrae_L5", "vertebrae_L4", "vertebrae_L3", "vertebrae_L2", "vertebrae_L1", "vertebrae_T12",
+         "vertebrae_T11", "vertebrae_T10", "vertebrae_T9", "vertebrae_T8", "vertebrae_T7", "vertebrae_T6",
+         "vertebrae_T5", "vertebrae_T4", "vertebrae_T3", "vertebrae_T2", "vertebrae_T1", "vertebrae_C7",
+         "vertebrae_C6", "vertebrae_C5", "vertebrae_C4", "vertebrae_C3", "vertebrae_C2", "vertebrae_C1"]
     ],
     "heartchambers_highres": [
         ["heart_myocardium"],
@@ -117,6 +139,10 @@ roi_groups = {
         ["patella", "tibia", "fibula", "tarsal", "metatarsal", "phalanges_feet",
          "ulna", "radius", "carpal", "metacarpal", "phalanges_hand"]
     ],
+    "appendicular_bones_mr": [
+        ["patella", "tibia", "fibula", "tarsal", "metatarsal", "phalanges_feet",
+         "ulna", "radius"]
+    ],
     "tissue_types": [
         ["subcutaneous_fat"],
         ["torso_fat"],
@@ -126,6 +152,12 @@ roi_groups = {
         ["subcutaneous_fat"],
         ["torso_fat"],
         ["skeletal_muscle"]
+    ],
+    "tissue_4_types": [
+        ["subcutaneous_fat"],
+        ["torso_fat"],
+        ["skeletal_muscle"],
+        ["intermuscular_fat"]
     ],
     "face": [
         ["face"]
@@ -168,10 +200,132 @@ roi_groups = {
         "sterno_thyroid_right", "sterno_thyroid_left", "thyrohyoid_right", "thyrohyoid_left",
         "prevertebral_right", "prevertebral_left"]
     ],
+    "oculomotor_muscles": [
+        ["skull"], 
+        ["eyeball_right", "eyeball_left", 
+        "levator_palpebrae_superioris_right", "levator_palpebrae_superioris_left", 
+        "superior_rectus_muscle_right", "superior_rectus_muscle_left",
+        "inferior_oblique_muscle_right", "inferior_oblique_muscle_left"],
+        ["lateral_rectus_muscle_right", "lateral_rectus_muscle_left", 
+        "superior_oblique_muscle_right", "superior_oblique_muscle_left",
+        "medial_rectus_muscle_right", "medial_rectus_muscle_left",
+        "inferior_rectus_muscle_right", "inferior_rectus_muscle_left", 
+        "optic_nerve_right", "optic_nerve_left"]
+    ],
+    "thigh_shoulder_muscles": [
+        ["quadriceps_femoris_left", "quadriceps_femoris_right", 
+        "thigh_medial_compartment_left", "thigh_medial_compartment_right",
+        "deltoid", "supraspinatus", "infraspinatus", "subscapularis", "coracobrachial", "trapezius"], 
+        ["thigh_posterior_compartment_left", "thigh_posterior_compartment_right", 
+        "sartorius_left", "sartorius_right",
+        "pectoralis_minor", "serratus_anterior", "teres_major", "triceps_brachii"]
+    ],
+    "thigh_shoulder_muscles_mr": [
+        ["quadriceps_femoris_left", "quadriceps_femoris_right", 
+        "thigh_medial_compartment_left", "thigh_medial_compartment_right",
+        "deltoid", "supraspinatus", "infraspinatus", "subscapularis", "coracobrachial", "trapezius"], 
+        ["thigh_posterior_compartment_left", "thigh_posterior_compartment_right", 
+        "sartorius_left", "sartorius_right",
+        "pectoralis_minor", "serratus_anterior", "teres_major", "triceps_brachii"]
+    ],
+    "lung_nodules": [
+        ["lung_nodules"]
+    ],
+    "kidney_cysts": [
+        ["kidney_cyst_left", "kidney_cyst_right"]
+    ],
+    "breasts": [
+        ["breast"]
+    ],
+    "ventricle_parts": [
+        ["ventricle_frontal_horn_left", "ventricle_occipital_horn_left", "ventricle_body_left",
+        "ventricle_temporal_horn_left", "ventricle_trigone_left", "ventricle_frontal_horn_right",
+        "ventricle_occipital_horn_right", "ventricle_body_right", "ventricle_temporal_horn_right",
+        "ventricle_trigone_right", "third_ventricle", "fourth_ventricle"]
+    ],
+    "aortic_sinuses": [
+        ["left_ventricular_outflow_tract", "right_coronary_cusp", "left_coronary_cusp", "non_coronary_cusp"]
+    ],
+    "aortic_dissection": [
+        ["aorta_true_lumen", "aorta_false_lumen"]
+    ],
+    "pulmonary_artery_landmarks": [
+        ["annulus", "sinotubular_junction"],
+        ["pul_annulus", "pul_sinotubular_junction", "pul_bifurcation", "pul_left_start", "pul_right_start"]
+    ],
+    "liver_segments": [
+        ["liver_segment_1", "liver_segment_2", "liver_segment_3", "liver_segment_4", "liver_segment_5", "liver_segment_6", "liver_segment_7", "liver_segment_8"]
+    ],
+    "liver_segments_mr": [
+        ["liver_segment_1", "liver_segment_2", "liver_segment_3", "liver_segment_4", "liver_segment_5", "liver_segment_6", "liver_segment_7", "liver_segment_8"]
+    ],
+    "liver_lesions": [
+        ["liver_lesions"]
+    ],
+    "liver_lesions_mr": [
+        ["liver_lesions"]
+    ],
+    "craniofacial_structures": [
+        ["head"],
+        ["skull"],
+        ["mandible", "teeth_lower", "sinus_maxillary", "sinus_frontal", "teeth_upper"],  
+    ],
+    "abdominal_muscles": [
+        ["pectoralis_major_right", "pectoralis_major_left", "rectus_abdominis_right", 
+         "rectus_abdominis_left", "serratus_anterior_right", "serratus_anterior_left"], 
+        ["latissimus_dorsi_right", "latissimus_dorsi_left", 
+         "trapezius_right", "trapezius_left", "external_oblique_right", "external_oblique_left"], 
+        ["internal_oblique_right", "internal_oblique_left", "erector_spinae_right", "erector_spinae_left", 
+         "transversospinalis_right", "transversospinalis_left", "psoas_major_right", "psoas_major_left", 
+         "quadratus_lumborum_right", "quadratus_lumborum_left"]
+    ],
+    "teeth": [
+        ["lower_jawbone", "upper_jawbone", "left_inferior_alveolar_canal", "right_inferior_alveolar_canal",
+         "left_maxillary_sinus", "right_maxillary_sinus", "pharynx", "left_mandibular_incisive_canal_fdi103",
+         "right_mandibular_incisive_canal_fdi104", "lingual_canal"],
+        ["upper_right_central_incisor_fdi11", "upper_right_lateral_incisor_fdi12", "upper_right_canine_fdi13",
+         "upper_right_first_premolar_fdi14", "upper_right_second_premolar_fdi15", "upper_right_first_molar_fdi16",
+         "upper_right_second_molar_fdi17", "upper_right_third_molar_fdi18",
+         "upper_left_central_incisor_fdi21", "upper_left_lateral_incisor_fdi22", "upper_left_canine_fdi23",
+         "upper_left_first_premolar_fdi24", "upper_left_second_premolar_fdi25", "upper_left_first_molar_fdi26",
+         "upper_left_second_molar_fdi27", "upper_left_third_molar_fdi28",
+         "lower_left_central_incisor_fdi31", "lower_left_lateral_incisor_fdi32", "lower_left_canine_fdi33",
+         "lower_left_first_premolar_fdi34", "lower_left_second_premolar_fdi35", "lower_left_first_molar_fdi36",
+         "lower_left_second_molar_fdi37", "lower_left_third_molar_fdi38",
+         "lower_right_central_incisor_fdi41", "lower_right_lateral_incisor_fdi42", "lower_right_canine_fdi43",
+         "lower_right_first_premolar_fdi44", "lower_right_second_premolar_fdi45", "lower_right_first_molar_fdi46",
+         "lower_right_second_molar_fdi47", "lower_right_third_molar_fdi48"],
+        ["bridge", "crown", "implant"],
+        ["upper_right_central_incisor_pulp_fdi111", "upper_right_lateral_incisor_pulp_fdi112", "upper_right_canine_pulp_fdi113",
+         "upper_right_first_premolar_pulp_fdi114", "upper_right_second_premolar_pulp_fdi115", "upper_right_first_molar_pulp_fdi116",
+         "upper_right_second_molar_pulp_fdi117", "upper_right_third_molar_pulp_fdi118",
+         "upper_left_central_incisor_pulp_fdi121", "upper_left_lateral_incisor_pulp_fdi122", "upper_left_canine_pulp_fdi123",
+         "upper_left_first_premolar_pulp_fdi124", "upper_left_second_premolar_pulp_fdi125", "upper_left_first_molar_pulp_fdi126",
+         "upper_left_second_molar_pulp_fdi127", "upper_left_third_molar_pulp_fdi128",
+         "lower_left_central_incisor_pulp_fdi131", "lower_left_lateral_incisor_pulp_fdi132", "lower_left_canine_pulp_fdi133",
+         "lower_left_first_premolar_pulp_fdi134", "lower_left_second_premolar_pulp_fdi135", "lower_left_first_molar_pulp_fdi136",
+         "lower_left_second_molar_pulp_fdi137", "lower_left_third_molar_pulp_fdi138",
+         "lower_right_central_incisor_pulp_fdi141", "lower_right_lateral_incisor_pulp_fdi142", "lower_right_canine_pulp_fdi143",
+         "lower_right_first_premolar_pulp_fdi144", "lower_right_second_premolar_pulp_fdi145", "lower_right_first_molar_pulp_fdi146",
+         "lower_right_second_molar_pulp_fdi147", "lower_right_third_molar_pulp_fdi148"]
+    ],
+    "trunk_cavities": [
+        ["abdominal_cavity", "thoracic_cavity", "pericardium", "mediastinum"]
+    ],
+    "brain_aneurysm": [
+        ["brain_aneurysm"]
+    ],
     "test": [
         ["ulna"]
     ]
 }
+
+roi_groups["total_v3"] = [
+    ["vertebrae_L6" if roi == "vertebrae_S1" else roi for roi in roi_group]
+    for roi_group in roi_groups["total"]
+]
+roi_groups["vertebrae_pp_refined"] = roi_groups["vertebrae_pp"]
+
 
 
 def plot_roi_group(ref_img, scene, rois, x, y, smoothing, roi_data, affine, task_name):
@@ -187,26 +341,30 @@ def plot_roi_group(ref_img, scene, rois, x, y, smoothing, roi_data, affine, task
             scene.add(cont_actor)
 
 
+# Images are passed here before being resampled back to original space. Therefore
+# most of the image they are rather isotropic when being passed here. So we skip
+# doing a resampling here.
 def plot_subject(ct_img, output_path, df=None, roi_data=None, smoothing=20,
                  task_name="total"):
-    subject_width = 330
-    # subject_height = 700
-    nr_cols = 10
 
-    window_size = (1800, 400)
-    # window_size = (1800, 1200)  # if we need higher res image of single class
+    nr_cols = len(roi_groups[task_name]) + 1
+
+    ct_img_shape = ct_img.shape
+    ct_img_zooms = ct_img.header.get_zooms()
+
+    subject_width = int(ct_img_shape[0] * ct_img_zooms[0] * 0.9)
+    subject_height = int(ct_img_shape[2] * ct_img_zooms[2] * 0.9)
+
+    window_size = (subject_width * nr_cols, subject_height)
 
     scene = window.Scene()
-    showm = window.ShowManager(scene, size=window_size, reset_camera=False)
-    showm.initialize()
 
     # ct_img = nib.load(subject_path)
     data = ct_img.get_fdata()
     data = data.transpose(1, 2, 0)  # Show sagittal view
     data = data[::-1, :, :]
     value_range = (-115, 225)  # soft tissue window
-    slice_actor = actor.slicer(data, ct_img.affine, value_range)
-    slice_actor.SetPosition(0, 0, 0)
+    slice_actor = volume_slice(data, ct_img.affine, value_range)
     scene.add(slice_actor)
 
     # Plot 3D rois
@@ -227,17 +385,14 @@ def plot_subject(ct_img, output_path, df=None, roi_data=None, smoothing=20,
     #                  focal_point=(612., 331., 228.),
     #                  view_up=(0.0, 1.0, 0.0))
 
-    scene.projection(proj_type="parallel")
-    scene.reset_camera_tight(margin_factor=1.02)  # need to do reset_camera=False in record for this to work in
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    window.record(scene, size=window_size,
-                  out_path=output_path, reset_camera=False)  # , reset_camera=False
-    scene.clear()
+    try:
+        save_scene(scene, output_path, window_size, parallel=True)
+    finally:
+        scene.clear()
 
 
 def generate_preview(ct_in, file_out, roi_data, smoothing, task_name):
-    from xvfbwrapper import Xvfb
     # do not set random seed, otherwise can not call xvfb in parallel, because all generate same tmp dir (numpy random seed is ok)
-    with Xvfb() as xvfb:
+    with fury_display_context():
         plot_subject(ct_in, file_out, None, roi_data, smoothing, task_name)
