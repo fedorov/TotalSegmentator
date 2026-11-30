@@ -2,16 +2,12 @@ import pathlib
 from pathlib import Path
 import json
 from functools import partial
-import time
 from typing import Union
 
 import numpy as np
-import pandas as pd
 import nibabel as nib
 from nibabel.nifti1 import Nifti1Image
 from tqdm import tqdm
-from p_tqdm import p_map
-import numpy.ma as ma
 
 from totalsegmentator.map_to_binary import class_map
 
@@ -58,8 +54,7 @@ def get_radiomics_features(seg_file, img_file="ct.nii.gz"):
 
 def get_radiomics_features_for_entire_dir(ct_file:Path, mask_dir:Path, file_out:Path):
     masks = sorted(list(mask_dir.glob("*.nii.gz")))
-    stats = p_map(partial(get_radiomics_features, img_file=ct_file),
-                    masks, num_cpus=1, disable=False)
+    stats = [get_radiomics_features(mask, ct_file) for mask in masks]
     stats = {mask_name: stats for mask_name, stats in stats}
     with open(file_out, "w") as f:
         json.dump(stats, f, indent=4)
@@ -81,33 +76,72 @@ def touches_border(mask):
     """
     Check if mask touches any of the borders. Then we do not calc any statistics for it because the mask
     is incomplete.
-    Do not check last slice by one previous, because segmentation on last slice often bad.
+    Do not check last two slices but the previous one, because segmentation on last slices often bad.
     """
-    if np.any(mask[1, :, :]) or np.any(mask[-2, :, :]):
+    if np.any(mask[:3, :, :]) or np.any(mask[-3:, :, :]):
         return True
-    if np.any(mask[:, 1, :]) or np.any(mask[:, -2, :]):
+    if np.any(mask[:, :3, :]) or np.any(mask[:, -3:, :]):
         return True
-    if np.any(mask[:, :, 1]) or np.any(mask[:, :, -2]):
+    if np.any(mask[:, :, :3]) or np.any(mask[:, :, -3:]):
         return True
     return False
 
 
-def get_basic_statistics(seg: np.array, 
-                         ct_file: Union[Path, Nifti1Image], 
-                         file_out: Union[Path, None]=None, 
+def _empty_extra_metrics(target):
+    target["n_voxels"] = 0
+    target["intensity_std"] = 0.0
+    target["intensity_min"] = 0.0
+    target["intensity_max"] = 0.0
+    target["centroid_vox"] = None
+    target["bbox_vox"] = None
+
+
+def _add_extra_metrics(target, data, ct):
+    """Add morphometric + intensity-distribution metrics for one structure.
+
+    centroid_vox and bbox_vox are in voxel/index coordinates (numpy axes i,j,k);
+    bbox_vox is [[i_min,i_max],[j_min,j_max],[k_min,k_max]] with inclusive maxima.
+    """
+    idx = np.argwhere(data)
+    if idx.shape[0] == 0:
+        _empty_extra_metrics(target)
+        return
+    vals = ct[data]
+    target["n_voxels"] = int(idx.shape[0])
+    target["intensity_std"] = float(np.std(vals, dtype=np.float64).round(5))
+    target["intensity_min"] = round(float(vals.min()), 5)
+    target["intensity_max"] = round(float(vals.max()), 5)
+    target["centroid_vox"] = [round(float(c), 2) for c in idx.mean(axis=0)]
+    target["bbox_vox"] = [[int(idx[:, a].min()), int(idx[:, a].max())] for a in range(idx.shape[1])]
+
+
+def get_basic_statistics(seg: np.array,
+                         ct_file: Union[Path, Nifti1Image],
+                         file_out: Union[Path, None]=None,
                          quiet: bool=False,
-                         task: str="total", 
+                         task: str="total",
                          exclude_masks_at_border: bool=True,
                          roi_subset: list=None,
-                         metric: str="mean"):
+                         metric: str="mean",
+                         normalized_intensities: bool=False,
+                         extra_metrics: bool=False):
     """
     ct_file: path to a ct_file or a nifti file object
+
+    extra_metrics: in addition to volume and intensity, also compute
+        n_voxels, intensity_std/min/max and the morphometric centroid_vox and
+        bbox_vox (both in voxel/index coordinates). Off by default to keep the
+        default runtime unchanged.
     """
-    ct_img = nib.load(ct_file) if type(ct_file) == pathlib.PosixPath else ct_file
-    ct = ct_img.get_fdata().astype(np.int16)
+    ct_img = nib.load(ct_file) if isinstance(ct_file, (str, Path)) else ct_file
+    # float32: no truncation of fractional (MR) intensities, no int16 overflow above 32767
+    ct = ct_img.get_fdata(dtype=np.float32)
     spacing = ct_img.header.get_zooms()
     vox_vol = spacing[0] * spacing[1] * spacing[2]
     
+    if normalized_intensities:
+        ct = (ct - ct.min()) / (ct.max() - ct.min())
+
     class_map_stats = class_map[task]
     if roi_subset is not None:
         class_map_stats = {k: v for k, v in class_map_stats.items() if v in roi_subset}
@@ -121,21 +155,20 @@ def get_basic_statistics(seg: np.array,
             # print(f"WARNING: {mask_name} touches border. Skipping.")
             stats[mask_name]["volume"] = 0.0
             stats[mask_name]["intensity"] = 0.0
+            if extra_metrics:
+                _empty_extra_metrics(stats[mask_name])
         else:
             stats[mask_name]["volume"] = data.sum() * vox_vol  # vol in mm3; 0.2s
-            roi_mask = (data > 0).astype(np.uint8)  # 0.16s
-            st = time.time()
+            has_voxels = data.any()
             if metric == "mean":
-                # stats[mask_name]["intensity"] = ct[roi_mask > 0].mean().round(2) if roi_mask.sum() > 0 else 0.0  # 3.0s
-                stats[mask_name]["intensity"] = np.average(ct, weights=roi_mask).round(2) if roi_mask.sum() > 0 else 0.0  # 0.9s  # fast lowres mode: 0.03s
+                stats[mask_name]["intensity"] = float(ct[data].mean(dtype=np.float64).round(5)) if has_voxels else 0.0
             elif metric == "median":
-                stats[mask_name]["intensity"] = np.median(ct[roi_mask > 0]).round(2) if roi_mask.sum() > 0 else 0.0  # 0.9s  # fast lowres mode: 0.014s
-            # print(f"took: {time.time()-st:.4f}s")
+                stats[mask_name]["intensity"] = round(float(np.median(ct[data])), 5) if has_voxels else 0.0
+            if extra_metrics:
+                _add_extra_metrics(stats[mask_name], data, ct)
 
     if file_out is not None:
-        # For nora json is good
-        # For other people csv might be better -> not really because here only for one subject each -> use json
         with open(file_out, "w") as f:
             json.dump(stats, f, indent=4)
-    else:
-        return stats
+
+    return stats

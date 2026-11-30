@@ -1,14 +1,33 @@
 set -e
 
 # To run these tests do
-# ./tests/tests.sh
+# ./tests/tests.sh <license_key>
 
 # Test device type selection function
 pytest -v tests/test_device_type.py
 
-# Test - multilabel prediction
-TotalSegmentator -i tests/reference_files/example_ct_sm.nii.gz -o tests/unittest_prediction.nii.gz -bs --ml -d cpu
+# Test config helpers
+pytest -v tests/test_config.py
+
+# Test task registry + totalseg_info command (no GPU/model needed)
+pytest -v tests/test_registry.py
+
+# Test empty crop handling (no GPU/model needed)
+pytest -v tests/test_nnunet_crop.py
+
+# Smoke test the introspection commands
+totalseg_info --list-tasks > /dev/null
+totalseg_info --classes -ta total --json > /dev/null
+TotalSegmentator --list-tasks > /dev/null
+
+# Test - multilabel prediction (also exercises --report manifest)
+TotalSegmentator -i tests/reference_files/example_ct_sm.nii.gz -o tests/unittest_prediction.nii.gz -bs --ml -d cpu --report tests/unittest_run_report.json
+python -c "import json; r=json.load(open('tests/unittest_run_report.json')); assert r['task']=='total' and r['num_classes']>0, r"
 pytest -v tests/test_end_to_end.py::test_end_to_end::test_prediction_multilabel
+
+# Test - multilabel prediction - high order resampling
+TotalSegmentator -i tests/reference_files/example_ct_sm.nii.gz -o tests/unittest_prediction_high_order.nii.gz -bs --ml -ho -d cpu
+pytest -v tests/test_end_to_end.py::test_end_to_end::test_prediction_multilabel_high_order
 
 # Test - roi subset
 # 2 cpus:
@@ -30,6 +49,9 @@ pytest -v tests/test_end_to_end.py::test_end_to_end::test_prediction_fast
 pytest -v tests/test_end_to_end.py::test_end_to_end::test_statistics
 pytest -v tests/test_end_to_end.py::test_end_to_end::test_preview
 
+# Research utilities: extra statistics metrics (no GPU needed)
+pytest -v tests/test_research_utils.py
+
 # Test - fast - multilabel
 TotalSegmentator -i tests/reference_files/example_ct_sm.nii.gz -o tests/unittest_prediction_fast.nii.gz --fast --ml -d cpu
 pytest -v tests/test_end_to_end.py::test_end_to_end::test_prediction_multilabel_fast
@@ -46,12 +68,19 @@ pytest -v tests/test_end_to_end.py::test_end_to_end::test_prediction_multilabel_
 totalseg_get_phase -i tests/reference_files/example_ct_sm.nii.gz -o tests/unittest_phase_prediction.json
 pytest -v tests/test_end_to_end.py::test_end_to_end::test_phase_prediction
 
+# Test body stats prediction
+totalseg_get_body_stats -i tests/reference_files/example_ct_sm.nii.gz -m ct -o tests/unittest_body_stats_prediction.json -d cpu -l $1
+pytest -v tests/test_end_to_end.py::test_end_to_end::test_body_stats_prediction
+
 # Cleanup generated files and directories
 rm -rf tests/unittest_prediction_roi_subset
 rm -rf tests/unittest_prediction_fast
 rm tests/unittest_prediction.nii.gz
+rm tests/unittest_prediction_high_order.nii.gz
 rm tests/unittest_prediction_fast.nii.gz
 rm tests/unittest_prediction_fast_force_split.nii.gz
 rm tests/unittest_prediction_fast_body_seg.nii.gz
 rm tests/unittest_phase_prediction.json
+rm tests/unittest_body_stats_prediction.json
+rm tests/unittest_run_report.json
 # rm tests/statistics.json
